@@ -1,4 +1,5 @@
 // Valuence: holt täglich Kurs, Aktienanzahl und Meldetermine aller Aktien aus Finnhub und legt sie in Supabase ab.
+// Seit 12.0 bleiben dazu Schluss, Hoch und Tief der letzten 45 Tage stehen (für Woche, Monat und Volatilität).
 // Läuft in GitHub Actions (Node 20 oder neuer, keine Pakete nötig). Angelegt wird ein Dokument: kurse/daten.
 //
 // Ablauf: 1) Anmeldung bei Supabase wie in der App  2) Ticker aller Aktien lesen
@@ -16,6 +17,7 @@
 //       kurs, vortag, datum, anzahl, waehrung,       Kurs in USD, Schluss des Vortags, Handelstag (New York), Aktien in Mio.
 //       seit,                                        Tag des ersten Abrufs dieser Aktie; nur Meldungen ab diesem Tag werden eingefroren
 //       naechsteMeldung: { datum, zeit } | null,      nächster Termin für Quartalszahlen
+//       verlauf: { JJJJ-MM-TT: [schluss, hoch, tief] },   Tageskurse der letzten 45 Tage; Hoch und Tief null, wenn sie fehlen
 //       meldungen: { JJJJ-MM-TT: { zeit, kurs, anzahl, erfasst, pruefen } }   Schlusskurs vor der Meldung, eingefroren
 //   } } }
 //   zeit: 'bmo' vor Börsenstart, 'amc' nach Börsenschluss, 'dmh' während des Handels, '' unbekannt
@@ -39,6 +41,7 @@ const RETRY = zahlAus(env.RETRY_MS, 20000);      // Wartezeit nach "zu viele Auf
 const TIMEOUT = zahlAus(env.TIMEOUT_MS, 30000);  // keine Antwort nach 30 Sekunden = Fehler
 const PFAD = 'kurse/daten';
 const ZURUECK = 10, VORAUS = 120, BEHALTEN = 120;   // Tage: Meldungen rückwirkend prüfen, Termine vorausschauen, eingefrorene Kurse aufheben
+const VERLAUF = 45;                                 // Tage: Tageskurse aufheben (ein Monat zurück, dazu Wochenende und Feiertage)
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function stop(text) { console.error('FEHLER: ' + text); process.exit(1); }
@@ -53,6 +56,7 @@ function werktageZwischen(a, b) {        // Montag bis Freitag nach a bis einsch
   for (let d = tagPlus(a, 1); d <= b && n < 30; d = tagPlus(d, 1)) { const w = new Date(d + 'T12:00:00Z').getUTCDay(); if (w !== 0 && w !== 6) n++; }
   return n;
 }
+function werktagDavor(iso) { let d = tagPlus(iso, -1); while ([0, 6].includes(new Date(d + 'T12:00:00Z').getUTCDay())) d = tagPlus(d, -1); return d; }
 const HEUTE = /^\d{4}-\d{2}-\d{2}$/.test(env.HEUTE || '') ? env.HEUTE : datum(Date.now() / 1000);
 const zahl = (x) => (typeof x === 'number' && isFinite(x) ? x : null);
 const zeitVon = (h) => (h === 'bmo' || h === 'amc' || h === 'dmh' ? h : '');
@@ -152,7 +156,34 @@ function aufheben(meldungen) {
   return out;
 }
 
-const kalenderFehler = {}, eingefroren = [], zuPruefen = [];
+// Tageskurse fortschreiben: heutiger Handelstag mit Schluss, Hoch und Tief; der Schluss des Vortags kommt aus derselben Antwort.
+// So fehlt nach einem ausgefallenen Lauf kein Schluss, und ein nachbörslicher Kurs wird am nächsten Tag durch den amtlichen ersetzt.
+function tageskurse(alt, e, q, ticker) {
+  const v = {}, ab = tagPlus(HEUTE, -VERLAUF), plus = (x) => (zahl(x) > 0 ? x : null);
+  Object.keys(alt || {}).forEach((d) => { if (d >= ab) v[d] = alt[d].slice(); });
+  if (plus(e.vortag)) {
+    const davor = Object.keys(v).filter((d) => d < e.datum).sort(), letzter = davor[davor.length - 1], gestern = werktagDavor(e.datum);
+    const f = letzter && splitVon(v[letzter], e.vortag);
+    if (f) {
+      davor.forEach((d) => { v[d] = v[d].map((x) => (x === null ? null : Math.round(x * f[1] / f[0] * 1e4) / 1e4)); });
+      splits.push(ticker + ' (' + f.join(':') + ')');
+    }
+    if (letzter === gestern) v[letzter][0] = e.vortag;
+    else if (!letzter || v[letzter][0] !== e.vortag) v[gestern] = [e.vortag, null, null];      // gleicher Schluss: dazwischen war nur Feiertag
+  }
+  v[e.datum] = [e.kurs, plus(q.h), plus(q.l)];
+  return Object.fromEntries(Object.keys(v).sort().map((d) => [d, v[d]]));
+}
+
+// Aktiensplit: der gespeicherte Schluss steht in einem glatten Verhältnis zum amtlichen Schluss desselben Tages (10:1, 3:2, 1:5).
+// Liegt der amtliche Schluss in der Spanne des Tages, war es nur ein Sprung nach Börsenschluss.
+function splitVon([schluss, hoch, tief], amtlich) {
+  if (!(schluss > 0) || (hoch && tief && amtlich <= hoch * 1.01 && amtlich >= tief * 0.99)) return null;
+  const x = schluss / amtlich, n = Math.round(x), m = Math.round(1 / x);
+  return [[n, 1], [3, 2], [1, m]].find(([a, b]) => a !== b && Math.abs(x * b / a - 1) <= 0.03) || null;
+}
+
+const kalenderFehler = {}, eingefroren = [], zuPruefen = [], splits = [];
 
 async function einLauf(ticker, vorher) {
   const sym = ticker.toUpperCase();
@@ -174,6 +205,7 @@ async function einLauf(ticker, vorher) {
     // Eintrag der ersten Skript-Fassung (ohne „seit“): ihre eingefrorenen Kurse können Meldungen vor der Beobachtung betreffen, sie entfallen
     meldungen: vorher && !vorher.seit ? {} : aufheben(vorher && vorher.meldungen)
   };
+  e.verlauf = tageskurse(vorher && vorher.verlauf, e, q, ticker);
 
   // Meldetermine: vergangene Tage prüfen (Kurs einfrieren), nächsten Termin merken
   let termine = null;
@@ -236,6 +268,7 @@ if (uebernommen.length) console.log('Alter Wert übernommen für: ' + uebernomme
 Object.keys(kalenderFehler).forEach((g) => console.log('::warning::Meldetermine nicht abrufbar (' + g + '): ' + kalenderFehler[g].join(', ')));
 if (eingefroren.length) console.log('Kurs vor der Quartalsmeldung eingefroren: ' + eingefroren.join(', '));
 if (zuPruefen.length) console.log('::warning::Lauf am Meldetag fehlte, eingefrorenen Kurs prüfen: ' + zuPruefen.join(', '));
+if (splits.length) console.log('Aktiensplit erkannt, Tageskurse umgerechnet: ' + splits.join(', '));
 if (!frisch) stop('Kein einziger Kurs kam an (' + Object.keys(gruende).join('; ') + '). Das Dokument bleibt unverändert.');
 
 await supabase('POST', '/rest/v1/valuence_docs?on_conflict=user_id,path', token,
