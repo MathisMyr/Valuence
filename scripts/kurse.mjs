@@ -15,6 +15,7 @@
 // Aufbau von kurse/daten (Schnittstelle zu Valuence):
 //   { quelle, stand, ohneKurs: [Ticker], aktien: { TICKER: {
 //       kurs, vortag, datum, anzahl, waehrung,       Kurs in USD, Schluss des Vortags, Handelstag (New York), Aktien in Mio.
+//       web,                                         Webseite des Unternehmens oder null (seit 14.1)
 //       seit,                                        Tag des ersten Abrufs dieser Aktie; nur Meldungen ab diesem Tag werden eingefroren
 //       naechsteMeldung: { datum, zeit } | null,      nächster Termin für Quartalszahlen
 //       verlauf: { JJJJ-MM-TT: [schluss, hoch, tief] },   Tageskurse der letzten 45 Tage; Hoch und Tief null, wenn sie fehlen
@@ -195,11 +196,12 @@ async function einLauf(ticker, vorher) {
   try { p = (await finnhub('/stock/profile2', { symbol: sym })) || {}; }
   catch (e) { console.log('::warning::' + ticker + ': Aktienanzahl nicht abrufbar (' + e.message + ')'); }
   finally { await sleep(PAUSE); }
-  const anzahl = zahl(p.shareOutstanding);
+  const anzahl = zahl(p.shareOutstanding), web = typeof p.weburl === 'string' ? p.weburl.trim() : '';
   const e = {
     kurs, vortag: zahl(q.pc), datum: datum(q.t),
     anzahl: anzahl && anzahl > 0 ? anzahl : null,
     waehrung: typeof p.currency === 'string' ? p.currency : null,
+    web: /^https?:\/\/[^\s<>"']+$/i.test(web) ? web : (vorher && vorher.web) || null,      // seit 14.1: Webseite; fehlt sie in der Antwort, bleibt die vorige
     seit: (vorher && vorher.seit) || HEUTE,
     naechsteMeldung: (vorher && vorher.naechsteMeldung) || null,
     // Eintrag der ersten Skript-Fassung (ohne „seit“): ihre eingefrorenen Kurse können Meldungen vor der Beobachtung betreffen, sie entfallen
